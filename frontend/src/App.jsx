@@ -249,7 +249,6 @@ export default function App() {
   const [fidelityMode, setFidelityMode] = useState("pro");
   const [withDb, setWithDb] = useState(false);
 
-  // generatedHtml = मुख्य सिंक कोड, previewSrcDoc = iframe साठी स्थिर सोर्स
   const [generatedHtml, setGeneratedHtml] = useState("");
   const [previewSrcDoc, setPreviewSrcDoc] = useState("");
   const [generatedDbCode, setGeneratedDbCode] = useState("");
@@ -269,9 +268,11 @@ export default function App() {
   const [editPrompt, setEditPrompt] = useState("");
   const [refining, setRefining] = useState(false);
 
-  // Visual Preview Editor स्टेट्स
+  // Visual Preview Editor स्टेट्स (Desktop व Mobile साठी स्वतंत्र Drag-Move सह)
   const [visualEditMode, setVisualEditMode] = useState(false);
+  const [visualToolMode, setVisualToolMode] = useState("edit"); // "edit" | "move"
   const [selectedElInfo, setSelectedElInfo] = useState(null);
+  const [canUndoVisual, setCanUndoVisual] = useState(false);
   const iframeRef = useRef(null);
 
   const [activeTab, setActiveTab] = useState("preview");
@@ -288,7 +289,6 @@ export default function App() {
   const [isDraggingWin, setIsDraggingWin] = useState(false);
   const dragOffsetRef = useRef({ x: 0, y: 0 });
 
-  // कॅनव्हास ड्रॉइंग + Shapes Box स्टेट्स
   const canvasRef = useRef(null);
   const previewSectionRef = useRef(null);
   const [isDrawing, setIsDrawing] = useState(false);
@@ -303,9 +303,12 @@ export default function App() {
 
   const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
+  const effectiveDeviceView = isMobileScreen ? "mobile" : deviceView;
+
   const applyNewHtmlToWorkspace = (newHtml) => {
     setGeneratedHtml(newHtml);
     setPreviewSrcDoc(newHtml);
+    setCanUndoVisual(false);
   };
 
   useEffect(() => {
@@ -389,7 +392,6 @@ export default function App() {
     setIsDraggingWin(true);
   };
 
-  // ड्रॉइंग शीट विंडोला पुन्हा तिच्या मूळ जागेवर (Dock) परत बसवणे
   const resetDockWindow = () => {
     setWinState("normal");
     setWinPos({ x: 24, y: 120 });
@@ -431,6 +433,10 @@ export default function App() {
       if (!e.data) return;
       if (e.data.type === "VISUAL_EL_SELECTED") {
         setSelectedElInfo(e.data.payload);
+      } else if (e.data.type === "VISUAL_EL_CLEARED") {
+        setSelectedElInfo(null);
+      } else if (e.data.type === "VISUAL_UNDO_STATE") {
+        setCanUndoVisual(Boolean(e.data.canUndo));
       } else if (e.data.type === "VISUAL_HTML_SYNC") {
         setGeneratedHtml(e.data.html);
         setFormatCache((prev) => ({ ...prev, html: e.data.html }));
@@ -445,28 +451,69 @@ export default function App() {
   const syncVisualModeToIframe = () => {
     const iframe = iframeRef.current;
     if (!iframe || !iframe.contentWindow) return;
-    iframe.contentWindow.postMessage({ type: "TOGGLE_VISUAL_EDIT", enabled: visualEditMode }, "*");
+    iframe.contentWindow.postMessage(
+      {
+        type: "TOGGLE_VISUAL_EDIT",
+        enabled: visualEditMode,
+        subMode: visualToolMode,
+        viewport: effectiveDeviceView, // "desktop" किंवा "mobile"
+      },
+      "*"
+    );
   };
 
   useEffect(() => {
     syncVisualModeToIframe();
-    if (!visualEditMode) setSelectedElInfo(null);
-  }, [visualEditMode, activeTab, isPreviewMaximized]);
+    if (!visualEditMode) {
+      setSelectedElInfo(null);
+      setVisualToolMode("edit");
+    }
+  }, [visualEditMode, visualToolMode, effectiveDeviceView, activeTab, isPreviewMaximized]);
 
   const sendVisualStyleCommand = (prop, value) => {
     const iframe = iframeRef.current;
     if (!iframe || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage({ type: "UPDATE_SELECTED_EL", prop, value }, "*");
-    setSelectedElInfo((prev) => (prev ? { ...prev, [prop]: value } : null));
+    if (!["delete", "selectParent", "undo", "duplicate", "resetPos"].includes(prop)) {
+      setSelectedElInfo((prev) => (prev ? { ...prev, [prop]: value } : null));
+    }
   };
 
   const getPreviewDocWithVisualBridge = (rawHtml) => {
     if (!rawHtml) return "";
+    const responsiveCss = `
+    <style id="ve-responsive-pos">
+      @media (min-width: 768px) {
+        [data-ve-moved] {
+          left: var(--ve-dx, 0px) !important;
+          top: var(--ve-dy, 0px) !important;
+        }
+      }
+      @media (max-width: 767px) {
+        [data-ve-moved] {
+          left: var(--ve-mx, 0px) !important;
+          top: var(--ve-my, 0px) !important;
+        }
+      }
+    </style>`;
+
     const bridgeScript = `
     <script id="ve-bridge-script">
       (function() {
         let editEnabled = false;
+        let subMode = 'edit';
+        let activeViewport = 'desktop'; // 'desktop' | 'mobile'
         let activeEl = null;
+        let undoStack = [];
+        let draggingEl = null;
+        let dragStartMouse = { x: 0, y: 0 };
+        let dragStartPos = { left: 0, top: 0 };
+
+        function pushUndoSnapshot() {
+          undoStack.push(document.body.innerHTML);
+          if (undoStack.length > 15) undoStack.shift();
+          window.parent.postMessage({ type: 'VISUAL_UNDO_STATE', canUndo: undoStack.length > 0 }, '*');
+        }
 
         function syncCleanHtml() {
           const clone = document.documentElement.cloneNode(true);
@@ -474,15 +521,141 @@ export default function App() {
             el.removeAttribute('data-ve-selected');
             el.removeAttribute('contenteditable');
             el.style.outline = '';
+            el.style.cursor = '';
           });
           const bridge = clone.querySelector('#ve-bridge-script');
           if (bridge) bridge.remove();
           window.parent.postMessage({ type: 'VISUAL_HTML_SYNC', html: '<!DOCTYPE html>\\n' + clone.outerHTML }, '*');
         }
 
+        function selectElement(el) {
+          if (!el || el === document.body || el === document.documentElement) return;
+          if (activeEl && activeEl !== el) {
+            activeEl.style.outline = '';
+            activeEl.style.cursor = '';
+            activeEl.removeAttribute('contenteditable');
+            activeEl.removeAttribute('data-ve-selected');
+          }
+          activeEl = el;
+          activeEl.setAttribute('data-ve-selected', 'true');
+          activeEl.style.outline = subMode === 'move' ? '2px solid #0ea5e9' : '2px dashed #ef4444';
+          activeEl.style.cursor = subMode === 'move' ? 'grab' : '';
+
+          const isLeafText = subMode === 'edit' && activeEl.children.length === 0 && activeEl.tagName !== 'IMG';
+          if (isLeafText) {
+            activeEl.setAttribute('contenteditable', 'true');
+            activeEl.focus();
+            activeEl.oninput = function() {
+              syncCleanHtml();
+            };
+          } else {
+            activeEl.removeAttribute('contenteditable');
+          }
+
+          const comp = window.getComputedStyle(activeEl);
+          window.parent.postMessage({
+            type: 'VISUAL_EL_SELECTED',
+            payload: {
+              tag: activeEl.tagName,
+              hasChildren: activeEl.children.length > 0,
+              text: isLeafText ? (activeEl.innerText || '') : '',
+              fontSize: parseInt(comp.fontSize) || 16,
+              borderRadius: parseInt(comp.borderRadius) || 0,
+              color: '#ffffff',
+              bgColor: '#4f46e5',
+              src: activeEl.tagName === 'IMG' ? activeEl.src : ''
+            }
+          }, '*');
+        }
+
+        function removeActiveElement() {
+          if (!activeEl || activeEl === document.body || activeEl === document.documentElement) return;
+          pushUndoSnapshot();
+          activeEl.remove();
+          activeEl = null;
+          window.parent.postMessage({ type: 'VISUAL_EL_CLEARED' }, '*');
+          syncCleanHtml();
+        }
+
+        // Desktop आणि Mobile साठी स्वतंत्र CSS Variables मध्ये पोझिशन साठवणे
+        function startElDrag(clientX, clientY, target) {
+          if (!editEnabled || subMode !== 'move') return;
+          if (!target || target === document.body || target === document.documentElement) return;
+          selectElement(target);
+          pushUndoSnapshot();
+          draggingEl = activeEl;
+          draggingEl.setAttribute('data-ve-moved', 'true');
+          if (window.getComputedStyle(draggingEl).position === 'static') {
+            draggingEl.style.position = 'relative';
+          }
+          const xVar = activeViewport === 'mobile' ? '--ve-mx' : '--ve-dx';
+          const yVar = activeViewport === 'mobile' ? '--ve-my' : '--ve-dy';
+          dragStartMouse = { x: clientX, y: clientY };
+          dragStartPos = {
+            left: parseFloat(draggingEl.style.getPropertyValue(xVar)) || 0,
+            top: parseFloat(draggingEl.style.getPropertyValue(yVar)) || 0
+          };
+          draggingEl.style.cursor = 'grabbing';
+        }
+
+        function moveElDrag(clientX, clientY) {
+          if (!draggingEl) return;
+          const dx = clientX - dragStartMouse.x;
+          const dy = clientY - dragStartMouse.y;
+          const xVar = activeViewport === 'mobile' ? '--ve-mx' : '--ve-dx';
+          const yVar = activeViewport === 'mobile' ? '--ve-my' : '--ve-dy';
+          draggingEl.style.setProperty(xVar, (dragStartPos.left + dx) + 'px');
+          draggingEl.style.setProperty(yVar, (dragStartPos.top + dy) + 'px');
+        }
+
+        function stopElDrag() {
+          if (!draggingEl) return;
+          draggingEl.style.cursor = 'grab';
+          draggingEl = null;
+          syncCleanHtml();
+        }
+
+        document.addEventListener('mousedown', function(e) {
+          if (editEnabled && subMode === 'move') {
+            e.preventDefault();
+            startElDrag(e.clientX, e.clientY, e.target);
+          }
+        }, true);
+
+        document.addEventListener('mousemove', function(e) {
+          if (draggingEl) {
+            e.preventDefault();
+            moveElDrag(e.clientX, e.clientY);
+          }
+        }, true);
+
+        document.addEventListener('mouseup', stopElDrag, true);
+
+        document.addEventListener('touchstart', function(e) {
+          if (editEnabled && subMode === 'move' && e.touches[0]) {
+            startElDrag(e.touches[0].clientX, e.touches[0].clientY, e.target);
+          }
+        }, { passive: false });
+
+        document.addEventListener('touchmove', function(e) {
+          if (draggingEl && e.touches[0]) {
+            e.preventDefault();
+            moveElDrag(e.touches[0].clientX, e.touches[0].clientY);
+          }
+        }, { passive: false });
+
+        document.addEventListener('touchend', stopElDrag, true);
+
         document.addEventListener('keydown', function(e) {
           if (e.key === 'Escape') {
             window.parent.postMessage({ type: 'IFRAME_ESCAPE_PRESSED' }, '*');
+          }
+          if (editEnabled && activeEl && (e.key === 'Delete' || e.key === 'Backspace')) {
+            const isEditingText = activeEl.getAttribute('contenteditable') === 'true';
+            if (!isEditingText) {
+              e.preventDefault();
+              removeActiveElement();
+            }
           }
         });
 
@@ -490,17 +663,60 @@ export default function App() {
           if (!e.data) return;
           if (e.data.type === 'TOGGLE_VISUAL_EDIT') {
             editEnabled = Boolean(e.data.enabled);
+            subMode = e.data.subMode || 'edit';
+            activeViewport = e.data.viewport || 'desktop';
             if (!editEnabled && activeEl) {
               activeEl.style.outline = '';
+              activeEl.style.cursor = '';
               activeEl.removeAttribute('contenteditable');
               activeEl.removeAttribute('data-ve-selected');
               activeEl = null;
+            } else if (editEnabled && activeEl) {
+              selectElement(activeEl);
             }
           }
-          if (e.data.type === 'UPDATE_SELECTED_EL' && activeEl) {
+          if (e.data.type === 'UPDATE_SELECTED_EL') {
             const { prop, value } = e.data;
+            if (prop === 'undo' && undoStack.length > 0) {
+              document.body.innerHTML = undoStack.pop();
+              activeEl = null;
+              window.parent.postMessage({ type: 'VISUAL_EL_CLEARED' }, '*');
+              window.parent.postMessage({ type: 'VISUAL_UNDO_STATE', canUndo: undoStack.length > 0 }, '*');
+              syncCleanHtml();
+              return;
+            }
+            if (!activeEl) return;
+            if (prop === 'delete') {
+              removeActiveElement();
+              return;
+            }
+            if (prop === 'selectParent' && activeEl.parentElement && activeEl.parentElement !== document.body) {
+              selectElement(activeEl.parentElement);
+              return;
+            }
+            if (prop === 'duplicate' && activeEl.parentElement) {
+              pushUndoSnapshot();
+              const copy = activeEl.cloneNode(true);
+              copy.removeAttribute('data-ve-selected');
+              copy.style.outline = '';
+              activeEl.parentElement.insertBefore(copy, activeEl.nextSibling);
+              selectElement(copy);
+              syncCleanHtml();
+              return;
+            }
+            if (prop === 'resetPos') {
+              pushUndoSnapshot();
+              const xVar = activeViewport === 'mobile' ? '--ve-mx' : '--ve-dx';
+              const yVar = activeViewport === 'mobile' ? '--ve-my' : '--ve-dy';
+              activeEl.style.removeProperty(xVar);
+              activeEl.style.removeProperty(yVar);
+              syncCleanHtml();
+              return;
+            }
+            pushUndoSnapshot();
             if (prop === 'text') activeEl.innerText = value;
             if (prop === 'fontSize') activeEl.style.fontSize = value + 'px';
+            if (prop === 'borderRadius') activeEl.style.borderRadius = value + 'px';
             if (prop === 'color') activeEl.style.color = value;
             if (prop === 'bgColor') activeEl.style.backgroundColor = value;
             if (prop === 'src' && activeEl.tagName === 'IMG') activeEl.src = value;
@@ -512,39 +728,20 @@ export default function App() {
           if (!editEnabled) return;
           e.preventDefault();
           e.stopPropagation();
-          if (activeEl && activeEl !== e.target) {
-            activeEl.style.outline = '';
-            activeEl.removeAttribute('contenteditable');
-            activeEl.removeAttribute('data-ve-selected');
-          }
-          activeEl = e.target;
-          activeEl.setAttribute('data-ve-selected', 'true');
-          activeEl.style.outline = '2px dashed #6366f1';
-          if (activeEl.tagName !== 'IMG') {
-            activeEl.setAttribute('contenteditable', 'true');
-            activeEl.focus();
-            activeEl.oninput = function() {
-              syncCleanHtml();
-            };
-          }
-          const comp = window.getComputedStyle(activeEl);
-          window.parent.postMessage({
-            type: 'VISUAL_EL_SELECTED',
-            payload: {
-              tag: activeEl.tagName,
-              text: activeEl.innerText || '',
-              fontSize: parseInt(comp.fontSize) || 16,
-              color: '#ffffff',
-              bgColor: '#4f46e5',
-              src: activeEl.tagName === 'IMG' ? activeEl.src : ''
-            }
-          }, '*');
+          selectElement(e.target);
         }, true);
       })();
     </script>`;
-    return rawHtml.includes("</body>")
-      ? rawHtml.replace("</body>", bridgeScript + "</body>")
-      : rawHtml + bridgeScript;
+
+    let doc = rawHtml;
+    if (!doc.includes('id="ve-responsive-pos"')) {
+      doc = doc.includes("</head>")
+        ? doc.replace("</head>", responsiveCss + "</head>")
+        : responsiveCss + doc;
+    }
+    return doc.includes("</body>")
+      ? doc.replace("</body>", bridgeScript + "</body>")
+      : doc + bridgeScript;
   };
 
   const showToast = (msg) => {
@@ -1416,13 +1613,13 @@ export default function App() {
           </div>
         </div>
 
-        {/* Visual Preview Editor Bar */}
+        {/* Visual Preview Editor Bar (Desktop/Mobile स्वतंत्र Drag-Move + Shared Edit/Delete) */}
         {generatedHtml && activeTab === "preview" && visualEditMode && (
           <div
             style={{
               display: "flex",
               alignItems: "center",
-              gap: "10px",
+              gap: "8px",
               padding: "8px 14px",
               background: t.subPanel,
               borderBottom: `1px solid ${t.accent}`,
@@ -1430,32 +1627,156 @@ export default function App() {
               fontSize: "12px",
             }}
           >
+            <div
+              style={{
+                display: "flex",
+                gap: "3px",
+                background: t.bg,
+                padding: "2px",
+                borderRadius: "6px",
+                border: `1px solid ${t.border}`,
+              }}
+            >
+              <button
+                className="dyn-btn"
+                onClick={() => setVisualToolMode("edit")}
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: "4px",
+                  background: visualToolMode === "edit" ? t.accent : "transparent",
+                  color: visualToolMode === "edit" ? "#fff" : t.muted,
+                  border: "none",
+                  fontSize: "11px",
+                  fontWeight: "700",
+                  cursor: "pointer",
+                }}
+              >
+                ✎ Edit (All Views)
+              </button>
+              <button
+                className="dyn-btn"
+                onClick={() => setVisualToolMode("move")}
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: "4px",
+                  background: visualToolMode === "move" ? "#0284c7" : "transparent",
+                  color: visualToolMode === "move" ? "#fff" : t.muted,
+                  border: "none",
+                  fontSize: "11px",
+                  fontWeight: "700",
+                  cursor: "pointer",
+                }}
+              >
+                ✥ Drag ({effectiveDeviceView === "mobile" ? "Mobile Only" : "Desktop Only"})
+              </button>
+            </div>
+
+            {canUndoVisual && (
+              <button
+                className="dyn-btn"
+                onClick={() => sendVisualStyleCommand("undo", true)}
+                style={{
+                  padding: "4px 9px",
+                  borderRadius: "5px",
+                  background: t.panel,
+                  color: t.text,
+                  border: `1px solid ${t.border}`,
+                  fontSize: "11px",
+                  fontWeight: "700",
+                  cursor: "pointer",
+                }}
+              >
+                ↶ Undo
+              </button>
+            )}
+
             {!selectedElInfo ? (
               <span style={{ color: t.muted }}>
-                Click any text, button, card, or image inside the preview below to edit continuously!
+                {visualToolMode === "move"
+                  ? `Drag elements for ${effectiveDeviceView.toUpperCase()} view only (other view stays untouched).`
+                  : "Click any text, photo, card, or box below to edit or delete across both views!"}
               </span>
             ) : (
               <>
                 <span style={{ fontWeight: "700", color: t.dot }}>
-                  Editing &lt;{selectedElInfo.tag.toLowerCase()}&gt;:
+                  &lt;{selectedElInfo.tag.toLowerCase()}&gt;
                 </span>
 
-                {selectedElInfo.tag !== "IMG" ? (
-                  <input
-                    type="text"
-                    value={selectedElInfo.text}
-                    onChange={(e) => sendVisualStyleCommand("text", e.target.value)}
-                    placeholder="Edit text..."
+                <button
+                  className="dyn-btn"
+                  onClick={() => sendVisualStyleCommand("selectParent", true)}
+                  style={{
+                    padding: "4px 8px",
+                    borderRadius: "5px",
+                    background: t.panel,
+                    color: t.text,
+                    border: `1px solid ${t.border}`,
+                    fontSize: "11px",
+                    fontWeight: "600",
+                    cursor: "pointer",
+                  }}
+                  title="Select outer card or container box"
+                >
+                  ↑ Parent Box
+                </button>
+
+                <button
+                  className="dyn-btn"
+                  onClick={() => sendVisualStyleCommand("duplicate", true)}
+                  style={{
+                    padding: "4px 8px",
+                    borderRadius: "5px",
+                    background: t.panel,
+                    color: t.text,
+                    border: `1px solid ${t.accent}`,
+                    fontSize: "11px",
+                    fontWeight: "600",
+                    cursor: "pointer",
+                  }}
+                  title="Duplicate selected card, button, or photo"
+                >
+                  ⧉ Duplicate
+                </button>
+
+                {visualToolMode === "move" && (
+                  <button
+                    className="dyn-btn"
+                    onClick={() => sendVisualStyleCommand("resetPos", true)}
                     style={{
                       padding: "4px 8px",
                       borderRadius: "5px",
-                      background: t.bg,
-                      color: t.text,
+                      background: t.panel,
+                      color: t.muted,
                       border: `1px solid ${t.border}`,
-                      fontSize: "12px",
+                      fontSize: "11px",
+                      fontWeight: "600",
+                      cursor: "pointer",
                     }}
-                  />
-                ) : (
+                    title={`Reset ${effectiveDeviceView} position only`}
+                  >
+                    Reset {effectiveDeviceView === "mobile" ? "Mobile" : "Desktop"} Pos
+                  </button>
+                )}
+
+                <button
+                  className="dyn-btn"
+                  onClick={() => sendVisualStyleCommand("delete", true)}
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: "5px",
+                    background: "#dc2626",
+                    color: "#fff",
+                    border: "none",
+                    fontSize: "11px",
+                    fontWeight: "700",
+                    cursor: "pointer",
+                  }}
+                  title="Remove selected element from both Desktop & Mobile views"
+                >
+                  🗑 Delete
+                </button>
+
+                {selectedElInfo.tag === "IMG" ? (
                   <>
                     <input
                       type="text"
@@ -1498,7 +1819,22 @@ export default function App() {
                       />
                     </label>
                   </>
-                )}
+                ) : visualToolMode === "edit" && !selectedElInfo.hasChildren ? (
+                  <input
+                    type="text"
+                    value={selectedElInfo.text}
+                    onChange={(e) => sendVisualStyleCommand("text", e.target.value)}
+                    placeholder="Edit text..."
+                    style={{
+                      padding: "4px 8px",
+                      borderRadius: "5px",
+                      background: t.bg,
+                      color: t.text,
+                      border: `1px solid ${t.border}`,
+                      fontSize: "12px",
+                    }}
+                  />
+                ) : null}
 
                 <label style={{ display: "flex", alignItems: "center", gap: "4px", color: t.muted }}>
                   Size:
@@ -1509,8 +1845,27 @@ export default function App() {
                     value={selectedElInfo.fontSize}
                     onChange={(e) => sendVisualStyleCommand("fontSize", e.target.value)}
                     style={{
-                      width: "52px",
-                      padding: "3px 6px",
+                      width: "48px",
+                      padding: "3px 5px",
+                      borderRadius: "5px",
+                      background: t.bg,
+                      color: t.text,
+                      border: `1px solid ${t.border}`,
+                    }}
+                  />
+                </label>
+
+                <label style={{ display: "flex", alignItems: "center", gap: "4px", color: t.muted }}>
+                  Radius:
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={selectedElInfo.borderRadius ?? 0}
+                    onChange={(e) => sendVisualStyleCommand("borderRadius", e.target.value)}
+                    style={{
+                      width: "48px",
+                      padding: "3px 5px",
                       borderRadius: "5px",
                       background: t.bg,
                       color: t.text,
@@ -1525,7 +1880,7 @@ export default function App() {
                     type="color"
                     value={selectedElInfo.color}
                     onChange={(e) => sendVisualStyleCommand("color", e.target.value)}
-                    style={{ width: "26px", height: "22px", border: "none", cursor: "pointer" }}
+                    style={{ width: "24px", height: "22px", border: "none", cursor: "pointer" }}
                   />
                 </label>
 
@@ -1535,7 +1890,7 @@ export default function App() {
                     type="color"
                     value={selectedElInfo.bgColor}
                     onChange={(e) => sendVisualStyleCommand("bgColor", e.target.value)}
-                    style={{ width: "26px", height: "22px", border: "none", cursor: "pointer" }}
+                    style={{ width: "24px", height: "22px", border: "none", cursor: "pointer" }}
                   />
                 </label>
               </>
